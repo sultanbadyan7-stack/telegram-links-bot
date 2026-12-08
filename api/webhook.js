@@ -9,14 +9,13 @@ const redis = new Redis({
 
 const ADMIN_ID = Number(process.env.ADMIN_ID);
 const LINKS_KEY = 'public_links';
-const COOLDOWN_SECONDS = 5; // الحد الزمني بالثواني بين كل ضغطة وأخرى
+const COOLDOWN_SECONDS = 5; // الحد الزمني بالثواني بين كل ضغطة زر
 
-// دالة التحقق من الحد الزمني لكل مستخدم (باستثناء المشرف)
-async function checkRateLimit(userId) {
+// التحقق من الحد الزمني لكل ضغطة زر (مستثنى للمشرف)
+async function checkButtonCooldown(userId) {
   if (userId === ADMIN_ID) return { allowed: true };
 
-  const key = `cooldown:${userId}`;
-  // تخزين مفتاح مؤقت ينتهي تلقائياً بعد COOLDOWN_SECONDS
+  const key = `btn_cooldown:${userId}`;
   const setResult = await redis.set(key, '1', { nx: true, ex: COOLDOWN_SECONDS });
 
   if (setResult === null) {
@@ -26,21 +25,22 @@ async function checkRateLimit(userId) {
   return { allowed: true };
 }
 
-// بناء لوحة الأزرار الرئيسية
-function mainKeyboard() {
+// أزرار القائمة الرئيسية
+function buildMainKeyboard() {
   return Markup.inlineKeyboard([
-    [Markup.button.callback('📚 عرض جميع الروابط', 'show_links')],
+    [Markup.button.callback('📚 عرض الروابط', 'show_links')],
   ]);
 }
 
-// بناء أزرار الروابط المحفوظة
+// أزرار الروابط المحفوظة
 async function buildLinksKeyboard() {
   const links = (await redis.get(LINKS_KEY)) || [];
   if (links.length === 0) {
     return {
-      text: '📭 لا توجد روابط مضافة حالياً.',
+      text: '📭 لا توجد روابط حالياً.',
       keyboard: Markup.inlineKeyboard([
         [Markup.button.callback('🔄 تحديث', 'show_links')],
+        [Markup.button.callback('🏠 الرئيسية', 'go_home')],
       ]),
     };
   }
@@ -48,53 +48,63 @@ async function buildLinksKeyboard() {
   const buttons = links.map((item) => [
     Markup.button.url(`🔗 ${item.title}`, item.url),
   ]);
-  buttons.push([Markup.button.callback('🔄 تحديث القائمة', 'show_links')]);
+  buttons.push([
+    Markup.button.callback('🔄 تحديث', 'show_links'),
+    Markup.button.callback('🏠 الرئيسية', 'go_home'),
+  ]);
 
   return {
-    text: `📌 اختر الرابط الذي تريد زيارته (${links.length}):`,
+    text: `📌 اختر من الأزرار التالية (${links.length}):`,
     keyboard: Markup.inlineKeyboard(buttons),
   };
 }
 
-// أمر البداية
-bot.start(async (ctx) => {
-  const limit = await checkRateLimit(ctx.from.id);
-  if (!limit.allowed) {
-    return ctx.reply(`⏳ يرجى الانتظار ${limit.remaining} ثوانٍ قبل إرسال طلب جديد.`);
-  }
-
-  const isAdmin = ctx.from.id === ADMIN_ID;
-  const welcomeMsg = isAdmin
-    ? '👋 أهلاً بك أيها المشرف!\n\nاستخدم الأزرار بالأسفل للتصفح، أو الأوامر:\n• `/add العنوان | الرابط`\n• `/delete رقم_الرابط`'
-    : '👋 أهلاً بك! استخدم الأزرار بالأسفل لتصفح الروابط المتاحة:';
-
-  await ctx.reply(welcomeMsg, {
-    parse_mode: 'Markdown',
-    ...mainKeyboard(),
-  });
-});
-
-// الاستجابة للضغط على زر عرض/تحديث الروابط
+// الضغط على زر عرض الروابط
 bot.action('show_links', async (ctx) => {
-  const limit = await checkRateLimit(ctx.from.id);
+  const limit = await checkButtonCooldown(ctx.from.id);
   if (!limit.allowed) {
     return ctx.answerCbQuery(
-      `⏳ انتظر ${limit.remaining} ثوانٍ قبل الضغط مرة أخرى!`,
+      `⏳ انتظر ${limit.remaining} ثوانٍ قبل الضغط مرة أخرى`,
       { show_alert: true }
     );
   }
 
   await ctx.answerCbQuery();
   const { text, keyboard } = await buildLinksKeyboard();
-
   try {
     await ctx.editMessageText(text, keyboard);
-  } catch (e) {
-    // تجاهل الخطأ إذا لم يتغير محتوى الرسالة عند التحديث
-  }
+  } catch (_) {}
 });
 
-// أمر الإضافة (للمشرف فقط)
+// الضغط على زر الرئيسية
+bot.action('go_home', async (ctx) => {
+  const limit = await checkButtonCooldown(ctx.from.id);
+  if (!limit.allowed) {
+    return ctx.answerCbQuery(
+      `⏳ انتظر ${limit.remaining} ثوانٍ قبل الضغط مرة أخرى`,
+      { show_alert: true }
+    );
+  }
+
+  await ctx.answerCbQuery();
+  try {
+    await ctx.editMessageText('👇 التفاعل متاح عبر الأزرار فقط:', buildMainKeyboard());
+  } catch (_) {}
+});
+
+// أوامر المشرف فقط
+bot.command('start', async (ctx) => {
+  if (ctx.from.id !== ADMIN_ID) {
+    // للزائر: نعرض الأزرار فقط عند بدء المحادثة
+    return ctx.reply('👇 اختر من الأزرار:', buildMainKeyboard());
+  }
+
+  await ctx.reply(
+    '👋 أهلاً بالمشرف!\n• `/add العنوان | الرابط`\n• `/delete رقم_الرابط`',
+    { parse_mode: 'Markdown', ...buildMainKeyboard() }
+  );
+});
+
 bot.command('add', async (ctx) => {
   if (ctx.from.id !== ADMIN_ID) return;
 
@@ -102,7 +112,7 @@ bot.command('add', async (ctx) => {
   const parts = input.split('|').map((s) => s.trim());
 
   if (parts.length !== 2 || !parts[0] || !parts[1].startsWith('http')) {
-    return ctx.reply('⚠️ الصيغة الصحيحة:\n`/add اسم الموقع | https://example.com`', {
+    return ctx.reply('⚠️ الصيغة: `/add العنوان | https://example.com`', {
       parse_mode: 'Markdown',
     });
   }
@@ -111,12 +121,9 @@ bot.command('add', async (ctx) => {
   links.push({ title: parts[0], url: parts[1] });
   await redis.set(LINKS_KEY, links);
 
-  await ctx.reply(`✅ تم حفظ الرابط بنجاح:\n*${parts[0]}*`, {
-    parse_mode: 'Markdown',
-  });
+  await ctx.reply(`✅ تمت الإضافة: *${parts[0]}*`, { parse_mode: 'Markdown' });
 });
 
-// أمر الحذف (للمشرف فقط)
 bot.command('delete', async (ctx) => {
   if (ctx.from.id !== ADMIN_ID) return;
 
@@ -125,7 +132,7 @@ bot.command('delete', async (ctx) => {
 
   if (isNaN(index) || index < 0 || index >= links.length) {
     const list = links.map((l, i) => `${i + 1}. ${l.title}`).join('\n') || 'لا توجد روابط.';
-    return ctx.reply(`⚠️ حدد رقم الرابط الصحيح للحذف:\n\n${list}`);
+    return ctx.reply(`⚠️ حدد رقم الرابط الصحيح:\n\n${list}`);
   }
 
   const removed = links.splice(index, 1)[0];
@@ -133,14 +140,12 @@ bot.command('delete', async (ctx) => {
   await ctx.reply(`🗑️ تم حذف: *${removed.title}*`, { parse_mode: 'Markdown' });
 });
 
-// منع الزوار من إرسال نصوص عشوائية وتوجيههم للأزرار فقط
-bot.on('text', async (ctx) => {
+// تجاهل أي رسالة أو أمر آخر يرسله المستخدم العادي (لا يرد البوت على الكتابة الحرة)
+bot.on('message', async (ctx) => {
   if (ctx.from.id === ADMIN_ID) return;
-
-  const limit = await checkRateLimit(ctx.from.id);
-  if (!limit.allowed) return;
-
-  await ctx.reply('👇 التفاعل متاح عبر الأزرار فقط:', mainKeyboard());
+  try {
+    await ctx.deleteMessage();
+  } catch (_) {}
 });
 
 export default async function handler(req, res) {
