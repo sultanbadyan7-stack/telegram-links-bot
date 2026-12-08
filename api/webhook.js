@@ -8,131 +8,149 @@ const redis = new Redis({
 });
 
 const ADMIN_ID = Number(process.env.ADMIN_ID);
-const LINKS_KEY = 'saved_links';
+const LINKS_KEY = 'public_links';
+const COOLDOWN_SECONDS = 5; // الحد الزمني بالثواني بين كل ضغطة وأخرى
 
-async function getLinks() {
-  const links = await redis.get(LINKS_KEY);
-  return Array.isArray(links) ? links : [];
+// دالة التحقق من الحد الزمني لكل مستخدم (باستثناء المشرف)
+async function checkRateLimit(userId) {
+  if (userId === ADMIN_ID) return { allowed: true };
+
+  const key = `cooldown:${userId}`;
+  // تخزين مفتاح مؤقت ينتهي تلقائياً بعد COOLDOWN_SECONDS
+  const setResult = await redis.set(key, '1', { nx: true, ex: COOLDOWN_SECONDS });
+
+  if (setResult === null) {
+    const ttl = await redis.ttl(key);
+    return { allowed: false, remaining: ttl > 0 ? ttl : COOLDOWN_SECONDS };
+  }
+  return { allowed: true };
 }
 
-bot.start((ctx) => {
-  ctx.reply(
-    'مرحباً بك في مكتبة الروابط!\nاختر من الأزرار بالأسفل أو استخدم الأوامر:\n/links - عرض جميع الروابط\n/search كلمة - البحث في الروابط',
-    Markup.inlineKeyboard([
-      [Markup.button.callback('📚 عرض جميع الروابط', 'show_all_links')],
-    ])
-  );
-});
+// بناء لوحة الأزرار الرئيسية
+function mainKeyboard() {
+  return Markup.inlineKeyboard([
+    [Markup.button.callback('📚 عرض جميع الروابط', 'show_links')],
+  ]);
+}
 
-bot.command('links', async (ctx) => {
-  await sendLinksList(ctx);
-});
-
-bot.action('show_all_links', async (ctx) => {
-  await ctx.answerCbQuery();
-  await sendLinksList(ctx);
-});
-
-async function sendLinksList(ctx) {
-  const links = await getLinks();
+// بناء أزرار الروابط المحفوظة
+async function buildLinksKeyboard() {
+  const links = (await redis.get(LINKS_KEY)) || [];
   if (links.length === 0) {
-    return ctx.reply('لا توجد روابط محفوظة حالياً.');
+    return {
+      text: '📭 لا توجد روابط مضافة حالياً.',
+      keyboard: Markup.inlineKeyboard([
+        [Markup.button.callback('🔄 تحديث', 'show_links')],
+      ]),
+    };
   }
 
-  let message = '📌 *قائمة الروابط المحفوظة:*\n\n';
-  links.forEach((item, index) => {
-    message += `${index + 1}. *${item.title}*\n🔗 ${item.url}\n\n`;
-  });
+  const buttons = links.map((item) => [
+    Markup.button.url(`🔗 ${item.title}`, item.url),
+  ]);
+  buttons.push([Markup.button.callback('🔄 تحديث القائمة', 'show_links')]);
 
-  await ctx.reply(message, {
-    parse_mode: 'Markdown',
-    disable_web_page_preview: true,
-  });
+  return {
+    text: `📌 اختر الرابط الذي تريد زيارته (${links.length}):`,
+    keyboard: Markup.inlineKeyboard(buttons),
+  };
 }
 
-bot.command('search', async (ctx) => {
-  const query = ctx.message.text.replace('/search', '').trim().toLowerCase();
-  if (!query) {
-    return ctx.reply('اكتب كلمة البحث بعد الأمر، مثال:\n`/search تصميم`', {
-      parse_mode: 'Markdown',
-    });
+// أمر البداية
+bot.start(async (ctx) => {
+  const limit = await checkRateLimit(ctx.from.id);
+  if (!limit.allowed) {
+    return ctx.reply(`⏳ يرجى الانتظار ${limit.remaining} ثوانٍ قبل إرسال طلب جديد.`);
   }
 
-  const links = await getLinks();
-  const results = links.filter(
-    (item) =>
-      item.title.toLowerCase().includes(query) ||
-      item.url.toLowerCase().includes(query)
-  );
+  const isAdmin = ctx.from.id === ADMIN_ID;
+  const welcomeMsg = isAdmin
+    ? '👋 أهلاً بك أيها المشرف!\n\nاستخدم الأزرار بالأسفل للتصفح، أو الأوامر:\n• `/add العنوان | الرابط`\n• `/delete رقم_الرابط`'
+    : '👋 أهلاً بك! استخدم الأزرار بالأسفل لتصفح الروابط المتاحة:';
 
-  if (results.length === 0) {
-    return ctx.reply(`لم أجد نتائج مطابقة لـ "${query}".`);
-  }
-
-  let message = `🔍 *نتائج البحث عن "${query}":*\n\n`;
-  results.forEach((item, index) => {
-    message += `${index + 1}. *${item.title}*\n🔗 ${item.url}\n\n`;
-  });
-
-  await ctx.reply(message, {
+  await ctx.reply(welcomeMsg, {
     parse_mode: 'Markdown',
-    disable_web_page_preview: true,
+    ...mainKeyboard(),
   });
 });
 
-bot.command('add', async (ctx) => {
-  if (ctx.from.id !== ADMIN_ID) {
-    return ctx.reply('عذراً، هذا الأمر مخصص لصاحب البوت فقط.');
+// الاستجابة للضغط على زر عرض/تحديث الروابط
+bot.action('show_links', async (ctx) => {
+  const limit = await checkRateLimit(ctx.from.id);
+  if (!limit.allowed) {
+    return ctx.answerCbQuery(
+      `⏳ انتظر ${limit.remaining} ثوانٍ قبل الضغط مرة أخرى!`,
+      { show_alert: true }
+    );
   }
+
+  await ctx.answerCbQuery();
+  const { text, keyboard } = await buildLinksKeyboard();
+
+  try {
+    await ctx.editMessageText(text, keyboard);
+  } catch (e) {
+    // تجاهل الخطأ إذا لم يتغير محتوى الرسالة عند التحديث
+  }
+});
+
+// أمر الإضافة (للمشرف فقط)
+bot.command('add', async (ctx) => {
+  if (ctx.from.id !== ADMIN_ID) return;
 
   const input = ctx.message.text.replace('/add', '').trim();
   const parts = input.split('|').map((s) => s.trim());
 
-  if (parts.length < 2 || !parts[0] || !parts[1].startsWith('http')) {
-    return ctx.reply(
-      'صيغة الإضافة غير صحيحة. استخدم الفاصل `|` كالتالي:\n`/add اسم الموقع | https://example.com`',
-      { parse_mode: 'Markdown' }
-    );
-  }
-
-  const [title, url] = parts;
-  const links = await getLinks();
-  links.push({ title, url });
-
-  await redis.set(LINKS_KEY, links);
-  await ctx.reply(`✅ تم حفظ الرابط بنجاح:\n*${title}*\n${url}`, {
-    parse_mode: 'Markdown',
-    disable_web_page_preview: true,
-  });
-});
-
-bot.command('delete', async (ctx) => {
-  if (ctx.from.id !== ADMIN_ID) {
-    return ctx.reply('عذراً، هذا الأمر مخصص لصاحب البوت فقط.');
-  }
-
-  const num = parseInt(ctx.message.text.replace('/delete', '').trim(), 10);
-  const links = await getLinks();
-
-  if (isNaN(num) || num < 1 || num > links.length) {
-    return ctx.reply('أدخل رقم الرابط الصحيح من قائمة /links، مثال:\n`/delete 1`', {
+  if (parts.length !== 2 || !parts[0] || !parts[1].startsWith('http')) {
+    return ctx.reply('⚠️ الصيغة الصحيحة:\n`/add اسم الموقع | https://example.com`', {
       parse_mode: 'Markdown',
     });
   }
 
-  const removed = links.splice(num - 1, 1)[0];
+  const links = (await redis.get(LINKS_KEY)) || [];
+  links.push({ title: parts[0], url: parts[1] });
+  await redis.set(LINKS_KEY, links);
+
+  await ctx.reply(`✅ تم حفظ الرابط بنجاح:\n*${parts[0]}*`, {
+    parse_mode: 'Markdown',
+  });
+});
+
+// أمر الحذف (للمشرف فقط)
+bot.command('delete', async (ctx) => {
+  if (ctx.from.id !== ADMIN_ID) return;
+
+  const links = (await redis.get(LINKS_KEY)) || [];
+  const index = parseInt(ctx.message.text.replace('/delete', '').trim(), 10) - 1;
+
+  if (isNaN(index) || index < 0 || index >= links.length) {
+    const list = links.map((l, i) => `${i + 1}. ${l.title}`).join('\n') || 'لا توجد روابط.';
+    return ctx.reply(`⚠️ حدد رقم الرابط الصحيح للحذف:\n\n${list}`);
+  }
+
+  const removed = links.splice(index, 1)[0];
   await redis.set(LINKS_KEY, links);
   await ctx.reply(`🗑️ تم حذف: *${removed.title}*`, { parse_mode: 'Markdown' });
+});
+
+// منع الزوار من إرسال نصوص عشوائية وتوجيههم للأزرار فقط
+bot.on('text', async (ctx) => {
+  if (ctx.from.id === ADMIN_ID) return;
+
+  const limit = await checkRateLimit(ctx.from.id);
+  if (!limit.allowed) return;
+
+  await ctx.reply('👇 التفاعل متاح عبر الأزرار فقط:', mainKeyboard());
 });
 
 export default async function handler(req, res) {
   if (req.method === 'POST') {
     try {
       await bot.handleUpdate(req.body);
-      return res.status(200).json({ ok: true });
-    } catch (error) {
-      console.error('Webhook Error:', error);
-      return res.status(500).json({ error: 'Failed to handle update' });
+      return res.status(200).send('OK');
+    } catch (err) {
+      console.error('Webhook Error:', err);
+      return res.status(500).send('Error');
     }
   }
   return res.status(200).send('Bot is running!');
